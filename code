@@ -1,0 +1,341 @@
+<script type="module">
+  import {
+    FilesetResolver,
+    PoseLandmarker
+  } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.mjs";
+
+  const video = document.getElementById("webcam");
+  const canvas = document.getElementById("overlay");
+  const ctx = canvas.getContext("2d");
+  const startScreen = document.getElementById("start-screen");
+  const startMessage = startScreen.querySelector("p");
+  const startBtn = document.getElementById("start-btn");
+  const resetBtn = document.getElementById("reset-btn");
+  const jumpCountEl = document.getElementById("jump-count");
+  const statusBanner = document.getElementById("status-banner");
+
+  const defaultStartMessage = startMessage.textContent;
+  const TRACKING_RESET_DELAY_MS = 700;
+  const JUMP_COOLDOWN_MS = 180;
+
+  let poseLandmarker = null;
+  let modelLoading = false;
+  let cameraStream = null;
+  let cameraStarting = false;
+  let lastVideoTime = -1;
+  let audioCtx = null;
+  let trackingLostAt = null;
+
+  let jumps = 0;
+  let smoothedHipY = null;
+  let baselineY = null;
+  let state = "GROUNDED";
+  let lastJumpTime = 0;
+
+  function setStatus(message, color) {
+    statusBanner.textContent = message;
+    statusBanner.style.borderColor = color;
+  }
+
+  function playBeep() {
+    if (!audioCtx || audioCtx.state !== "running") return;
+
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+    gain.gain.setValueAtTime(0.25, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.08);
+
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.08);
+  }
+
+  async function initPoseModel() {
+    if (modelLoading || poseLandmarker) return Boolean(poseLandmarker);
+
+    modelLoading = true;
+    startBtn.disabled = true;
+    startBtn.textContent = "Loading AI Model...";
+    startMessage.textContent = defaultStartMessage;
+
+    try {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm"
+      );
+
+      let loadError;
+      for (const delegate of ["GPU", "CPU"]) {
+        try {
+          poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath:
+                "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+              delegate
+            },
+            runningMode: "VIDEO",
+            numPoses: 1
+          });
+          break;
+        } catch (error) {
+          loadError = error;
+          console.warn(`Could not load pose model with ${delegate}; trying fallback.`, error);
+        }
+      }
+
+      if (!poseLandmarker) throw loadError || new Error("Could not load the pose model.");
+
+      startBtn.disabled = false;
+      startBtn.textContent = "Start Camera";
+      return true;
+    } catch (error) {
+      console.error("Could not load pose model:", error);
+      startMessage.textContent =
+        "The AI model couldn't load. Check your internet connection, then try again.";
+      startBtn.disabled = false;
+      startBtn.textContent = "Retry AI Model";
+      return false;
+    } finally {
+      modelLoading = false;
+    }
+  }
+
+  function waitForVideoData() {
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve, reject) => {
+      const onLoaded = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = () => {
+        cleanup();
+        reject(new Error("The camera video could not be started."));
+      };
+      const cleanup = () => {
+        video.removeEventListener("loadeddata", onLoaded);
+        video.removeEventListener("error", onError);
+      };
+
+      video.addEventListener("loadeddata", onLoaded, { once: true });
+      video.addEventListener("error", onError, { once: true });
+    });
+  }
+
+  async function startCamera() {
+    if (cameraStarting || cameraStream) return;
+    cameraStarting = true;
+    startBtn.disabled = true;
+    startBtn.textContent = "Starting Camera...";
+    startMessage.textContent = defaultStartMessage;
+
+    let newStream;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Camera access isn't available in this browser.");
+      }
+
+      newStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30 }
+        },
+        audio: false
+      });
+
+      video.srcObject = newStream;
+      await video.play();
+      await waitForVideoData();
+
+      cameraStream = newStream;
+      startScreen.style.display = "none";
+      setStatus("Stand in view of the camera to begin tracking", "#38bdf8");
+      lastVideoTime = -1;
+      requestAnimationFrame(predictWebcam);
+    } catch (error) {
+      console.error("Could not start camera:", error);
+      newStream?.getTracks().forEach(track => track.stop());
+      video.srcObject = null;
+
+      startMessage.textContent =
+        "Camera couldn't start. Allow camera access, use a secure HTTPS page, then try again.";
+      startBtn.disabled = false;
+      startBtn.textContent = "Try Camera Again";
+    } finally {
+      cameraStarting = false;
+    }
+  }
+
+  startBtn.addEventListener("click", async () => {
+    if (!poseLandmarker) {
+      const loaded = await initPoseModel();
+      if (!loaded) return;
+    }
+
+    // Audio is optional; the counter still works if audio isn't supported.
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (AudioContextClass) {
+        audioCtx ||= new AudioContextClass();
+        await audioCtx.resume();
+      }
+    } catch (error) {
+      console.warn("Audio is unavailable; continuing without beeps.", error);
+    }
+
+    await startCamera();
+  });
+
+  resetBtn.addEventListener("click", () => {
+    jumps = 0;
+    baselineY = null;
+    smoothedHipY = null;
+    state = "GROUNDED";
+    lastJumpTime = 0;
+    trackingLostAt = null;
+    jumpCountEl.textContent = "0";
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  });
+
+  function handleTrackingLoss(message, nowMs) {
+    setStatus(message, "#f59e0b");
+
+    if (trackingLostAt === null) {
+      trackingLostAt = nowMs;
+      // Don't count a jump based on a landing after tracking was interrupted.
+      state = "GROUNDED";
+    }
+
+    if (nowMs - trackingLostAt >= TRACKING_RESET_DELAY_MS) {
+      baselineY = null;
+      smoothedHipY = null;
+    }
+  }
+
+  function processJump(landmarks, nowMs) {
+    const lShoulder = landmarks[11];
+    const rShoulder = landmarks[12];
+    const lHip = landmarks[23];
+    const rHip = landmarks[24];
+
+    const visible = [lShoulder, rShoulder, lHip, rHip].every(
+      point => point && (point.visibility ?? 0) > 0.6
+    );
+
+    if (!visible) {
+      handleTrackingLoss("Step back so shoulders & hips are visible", nowMs);
+      return;
+    }
+
+    if (trackingLostAt !== null) {
+      if (nowMs - trackingLostAt >= TRACKING_RESET_DELAY_MS) {
+        baselineY = null;
+        smoothedHipY = null;
+      }
+      trackingLostAt = null;
+    }
+
+    const shoulderY = (lShoulder.y + rShoulder.y) / 2;
+    const rawHipY = (lHip.y + rHip.y) / 2;
+    const hipX = (lHip.x + rHip.x) / 2;
+
+    const alpha = 0.45;
+    smoothedHipY = smoothedHipY === null
+      ? rawHipY
+      : alpha * rawHipY + (1 - alpha) * smoothedHipY;
+
+    const torsoHeight = Math.abs(smoothedHipY - shoulderY);
+    const jumpThreshold = torsoHeight * 0.16;
+
+    if (state === "GROUNDED") {
+      baselineY = baselineY === null
+        ? smoothedHipY
+        : 0.06 * smoothedHipY + 0.94 * baselineY;
+
+      if (baselineY - smoothedHipY > jumpThreshold) {
+        state = "AIRBORNE";
+      }
+    } else if (baselineY - smoothedHipY < jumpThreshold * 0.4) {
+      if (nowMs - lastJumpTime > JUMP_COOLDOWN_MS) {
+        jumps++;
+        lastJumpTime = nowMs;
+        jumpCountEl.textContent = String(jumps);
+        playBeep();
+      }
+      state = "GROUNDED";
+    }
+
+    setStatus(
+      state === "AIRBORNE" ? "AIRBORNE!" : "Tracking Active - Jump!",
+      state === "AIRBORNE" ? "#22c55e" : "#38bdf8"
+    );
+
+    drawVisualGuides(hipX, smoothedHipY, baselineY, jumpThreshold);
+  }
+
+  function drawVisualGuides(hipX, currentY, baseY, threshold) {
+    const w = canvas.width;
+    const h = canvas.height;
+
+    if (baseY !== null) {
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
+      ctx.lineWidth = 3;
+      ctx.setLineDash([10, 10]);
+      ctx.beginPath();
+      ctx.moveTo(0, baseY * h);
+      ctx.lineTo(w, baseY * h);
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(34, 197, 94, 0.7)";
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(0, (baseY - threshold) * h);
+      ctx.lineTo(w, (baseY - threshold) * h);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = state === "AIRBORNE" ? "#22c55e" : "#38bdf8";
+    ctx.beginPath();
+    ctx.arc(hipX * w, currentY * h, 14, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+
+  function predictWebcam() {
+    if (!cameraStream || !poseLandmarker) return;
+
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+
+    const nowMs = performance.now();
+
+    if (video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      try {
+        const results = poseLandmarker.detectForVideo(video, nowMs);
+        if (results.landmarks?.length) {
+          processJump(results.landmarks[0], nowMs);
+        } else {
+          handleTrackingLoss("No person detected in frame", nowMs);
+        }
+      } catch (error) {
+        console.error("Pose detection failed:", error);
+        setStatus("Tracking error. Reload the page to try again.", "#ef4444");
+      }
+    }
+
+    requestAnimationFrame(predictWebcam);
+  }
+
+  initPoseModel();
+</script>
