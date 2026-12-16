@@ -208,7 +208,7 @@
 
     <div id="start-screen">
       <h1>Jump Rope Counter</h1>
-      <p>Prop up your iPad or Chromebook so your whole upper body and hips are visible in the camera, then start jumping!</p>
+      <p>Prop up your iPad or Chromebook so your head, shoulders, and hips are visible in the camera, then start jumping!</p>
       <button id="start-btn" disabled>Loading AI Model...</button>
     </div>
   </div>
@@ -232,6 +232,8 @@
     const defaultStartMessage = startMessage.textContent;
     const TRACKING_RESET_DELAY_MS = 700;
     const JUMP_COOLDOWN_MS = 180;
+    const JUMP_THRESHOLD = 0.12;
+    const LANDING_THRESHOLD = 0.045;
 
     let poseLandmarker = null;
     let modelLoading = false;
@@ -242,10 +244,25 @@
     let trackingLostAt = null;
 
     let jumps = 0;
-    let smoothedHipY = null;
-    let baselineY = null;
+    let torsoHeight = null;
+    const trackers = {
+      head: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
+      shoulders: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
+      hips: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false }
+    };
     let state = "GROUNDED";
     let lastJumpTime = 0;
+
+    function resetTracking() {
+      torsoHeight = null;
+      for (const tracker of Object.values(trackers)) {
+        tracker.smoothedY = null;
+        tracker.baselineY = null;
+        tracker.score = 0;
+        tracker.visible = false;
+      }
+      state = "GROUNDED";
+    }
 
     function setStatus(message, color) {
       statusBanner.textContent = message;
@@ -412,9 +429,7 @@
 
     resetBtn.addEventListener("click", () => {
       jumps = 0;
-      baselineY = null;
-      smoothedHipY = null;
-      state = "GROUNDED";
+      resetTracking();
       lastJumpTime = 0;
       trackingLostAt = null;
       jumpCountEl.textContent = "0";
@@ -430,23 +445,34 @@
       }
 
       if (nowMs - trackingLostAt >= TRACKING_RESET_DELAY_MS) {
-        baselineY = null;
-        smoothedHipY = null;
+        resetTracking();
       }
     }
 
     function processJump(landmarks, nowMs) {
+      const isVisible = point => point && (point.visibility ?? 0) > 0.6;
+      const nose = landmarks[0];
       const lShoulder = landmarks[11];
       const rShoulder = landmarks[12];
       const lHip = landmarks[23];
       const rHip = landmarks[24];
 
-      const visible = [lShoulder, rShoulder, lHip, rHip].every(
-        point => point && (point.visibility ?? 0) > 0.6
-      );
+      const shoulderVisible = isVisible(lShoulder) && isVisible(rShoulder);
+      const hipVisible = isVisible(lHip) && isVisible(rHip);
+      const observations = {
+        head: isVisible(nose) ? { x: nose.x, y: nose.y } : null,
+        shoulders: shoulderVisible
+          ? { x: (lShoulder.x + rShoulder.x) / 2, y: (lShoulder.y + rShoulder.y) / 2 }
+          : null,
+        hips: hipVisible
+          ? { x: (lHip.x + rHip.x) / 2, y: (lHip.y + rHip.y) / 2 }
+          : null
+      };
+      const visibleTrackers = Object.entries(observations)
+        .filter(([, point]) => point !== null);
 
-      if (!visible) {
-        handleTrackingLoss("Step back so shoulders & hips are visible", nowMs);
+      if (visibleTrackers.length < 2) {
+        handleTrackingLoss("Keep your head, shoulders, and hips in view", nowMs);
         return;
       }
 
@@ -458,27 +484,56 @@
         trackingLostAt = null;
       }
 
-      const shoulderY = (lShoulder.y + rShoulder.y) / 2;
-      const rawHipY = (lHip.y + rHip.y) / 2;
-      const hipX = (lHip.x + rHip.x) / 2;
+      if (shoulderVisible && hipVisible) {
+        const measuredTorsoHeight = Math.abs(observations.shoulders.y - observations.hips.y);
+        if (measuredTorsoHeight > 0.02) {
+          torsoHeight = torsoHeight === null
+            ? measuredTorsoHeight
+            : 0.03 * measuredTorsoHeight + 0.97 * torsoHeight;
+        }
+      }
 
-      const alpha = 0.45;
-      smoothedHipY = smoothedHipY === null
-        ? rawHipY
-        : alpha * rawHipY + (1 - alpha) * smoothedHipY;
+      if (torsoHeight === null) {
+        handleTrackingLoss("Step back so your shoulders and hips are visible", nowMs);
+        return;
+      }
 
-      const torsoHeight = Math.abs(smoothedHipY - shoulderY);
-      const jumpThreshold = torsoHeight * 0.16;
+      const visibleScores = [];
+      for (const [name, point] of visibleTrackers) {
+        const tracker = trackers[name];
+        tracker.visible = true;
+        tracker.x = point.x;
+        tracker.smoothedY = tracker.smoothedY === null
+          ? point.y
+          : 0.45 * point.y + 0.55 * tracker.smoothedY;
+        tracker.y = tracker.smoothedY;
+
+        if (tracker.baselineY === null) {
+          tracker.baselineY = tracker.smoothedY;
+        }
+        tracker.score = (tracker.baselineY - tracker.smoothedY) / torsoHeight;
+        visibleScores.push(tracker);
+      }
+      for (const [name, point] of Object.entries(observations)) {
+        if (point === null) trackers[name].visible = false;
+      }
+
+      const landedTrackers = visibleScores.filter(
+        tracker => tracker.score < LANDING_THRESHOLD
+      ).length;
 
       if (state === "GROUNDED") {
-        baselineY = baselineY === null
-          ? smoothedHipY
-          : 0.06 * smoothedHipY + 0.94 * baselineY;
-
-        if (baselineY - smoothedHipY > jumpThreshold) {
+        for (const tracker of visibleScores) {
+          tracker.baselineY = 0.06 * tracker.smoothedY + 0.94 * tracker.baselineY;
+          tracker.score = (tracker.baselineY - tracker.smoothedY) / torsoHeight;
+        }
+        const confirmedJump = visibleScores.filter(
+          tracker => tracker.score > JUMP_THRESHOLD
+        ).length;
+        if (confirmedJump >= 2) {
           state = "AIRBORNE";
         }
-      } else if (baselineY - smoothedHipY < jumpThreshold * 0.4) {
+      } else if (landedTrackers >= 2) {
         if (nowMs - lastJumpTime > JUMP_COOLDOWN_MS) {
           jumps++;
           lastJumpTime = nowMs;
@@ -493,34 +548,21 @@
         state === "AIRBORNE" ? "#22c55e" : "#38bdf8"
       );
 
-      drawVisualGuides(hipX, smoothedHipY, baselineY, jumpThreshold);
+      drawVisualGuides();
     }
 
-    function drawVisualGuides(hipX, currentY, baseY, threshold) {
+    function drawVisualGuides() {
       const w = canvas.width;
       const h = canvas.height;
 
-      if (baseY !== null) {
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
-        ctx.lineWidth = 3;
-        ctx.setLineDash([10, 10]);
-        ctx.beginPath();
-        ctx.moveTo(0, baseY * h);
-        ctx.lineTo(w, baseY * h);
-        ctx.stroke();
+      for (const tracker of Object.values(trackers)) {
+        if (!tracker.visible) continue;
 
-        ctx.strokeStyle = "rgba(34, 197, 94, 0.7)";
-        ctx.setLineDash([]);
+        ctx.fillStyle = tracker.score > JUMP_THRESHOLD ? "#22c55e" : "#38bdf8";
         ctx.beginPath();
-        ctx.moveTo(0, (baseY - threshold) * h);
-        ctx.lineTo(w, (baseY - threshold) * h);
-        ctx.stroke();
+        ctx.arc(tracker.x * w, tracker.y * h, 10, 0, 2 * Math.PI);
+        ctx.fill();
       }
-
-      ctx.fillStyle = state === "AIRBORNE" ? "#22c55e" : "#38bdf8";
-      ctx.beginPath();
-      ctx.arc(hipX * w, currentY * h, 14, 0, 2 * Math.PI);
-      ctx.fill();
     }
 
     function predictWebcam() {
