@@ -232,8 +232,8 @@
     const defaultStartMessage = startMessage.textContent;
     const TRACKING_RESET_DELAY_MS = 700;
     const JUMP_COOLDOWN_MS = 180;
-    const JUMP_THRESHOLD = 0.06;
-    const LANDING_THRESHOLD = 0.025;
+    const JUMP_THRESHOLD = 0.045;
+    const LANDING_THRESHOLD = 0.02;
 
     let poseLandmarker = null;
     let modelLoading = false;
@@ -247,7 +247,8 @@
     let torsoHeight = null;
     const trackers = {
       head: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
-      shoulders: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
+      leftShoulder: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
+      rightShoulder: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
       hips: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false }
     };
     let state = "GROUNDED";
@@ -461,9 +462,8 @@
       const hipVisible = isVisible(lHip) && isVisible(rHip);
       const observations = {
         head: isVisible(nose) ? { x: nose.x, y: nose.y } : null,
-        shoulders: shoulderVisible
-          ? { x: (lShoulder.x + rShoulder.x) / 2, y: (lShoulder.y + rShoulder.y) / 2 }
-          : null,
+        leftShoulder: isVisible(lShoulder) ? { x: lShoulder.x, y: lShoulder.y } : null,
+        rightShoulder: isVisible(rShoulder) ? { x: rShoulder.x, y: rShoulder.y } : null,
         hips: hipVisible
           ? { x: (lHip.x + rHip.x) / 2, y: (lHip.y + rHip.y) / 2 }
           : null
@@ -478,14 +478,14 @@
 
       if (trackingLostAt !== null) {
         if (nowMs - trackingLostAt >= TRACKING_RESET_DELAY_MS) {
-          baselineY = null;
-          smoothedHipY = null;
+          resetTracking();
         }
         trackingLostAt = null;
       }
 
       if (shoulderVisible && hipVisible) {
-        const measuredTorsoHeight = Math.abs(observations.shoulders.y - observations.hips.y);
+        const shoulderY = (lShoulder.y + rShoulder.y) / 2;
+        const measuredTorsoHeight = Math.abs(shoulderY - observations.hips.y);
         if (measuredTorsoHeight > 0.02) {
           torsoHeight = torsoHeight === null
             ? measuredTorsoHeight
@@ -501,6 +501,7 @@
       const visibleScores = [];
       for (const [name, point] of visibleTrackers) {
         const tracker = trackers[name];
+        if (!tracker) continue;
         tracker.visible = true;
         tracker.x = point.x;
         tracker.smoothedY = tracker.smoothedY === null
@@ -519,7 +520,7 @@
       }
 
       const landedTrackers = visibleScores.filter(
-        tracker => tracker.score < LANDING_THRESHOLD
+        tracker => Math.abs(tracker.score) < LANDING_THRESHOLD
       ).length;
 
       if (state === "GROUNDED") {
