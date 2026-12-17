@@ -208,7 +208,7 @@
 
     <div id="start-screen">
       <h1>Jump Rope Counter</h1>
-      <p>Prop up your iPad or Chromebook so your head, shoulders, and hips are visible in the camera, then start jumping!</p>
+      <p>Prop up your iPad or Chromebook so your head, shoulders, and hips are visible. After the camera starts, stand still while the app scans your body, then begin jumping.</p>
       <button id="start-btn" disabled>Loading AI Model...</button>
     </div>
   </div>
@@ -235,6 +235,8 @@
     const JUMP_THRESHOLD = 0.045;
     const LANDING_THRESHOLD = 0.02;
     const SINGLE_TRACKER_CONFIRM_FRAMES = 2;
+    const CALIBRATION_STABLE_MS = 1000;
+    const CALIBRATION_MOTION_TOLERANCE = 0.05;
 
     let poseLandmarker = null;
     let modelLoading = false;
@@ -246,6 +248,11 @@
 
     let jumps = 0;
     let torsoHeight = null;
+    let isCalibrated = false;
+    let calibrationStartedAt = null;
+    let calibrationAnchorPoints = null;
+    let calibrationSums = null;
+    let calibrationFrames = 0;
     const trackers = {
       head: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
       leftShoulder: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
@@ -267,6 +274,11 @@
         tracker.visible = false;
       }
       state = "GROUNDED";
+      isCalibrated = false;
+      calibrationStartedAt = null;
+      calibrationAnchorPoints = null;
+      calibrationSums = null;
+      calibrationFrames = 0;
       jumpCandidateFrames = 0;
       jumpCandidateTrackers.clear();
       airborneTrackers.clear();
@@ -399,7 +411,8 @@
 
         cameraStream = newStream;
         startScreen.style.display = "none";
-        setStatus("Stand in view of the camera to begin tracking", "#38bdf8");
+        resetTracking();
+        setStatus("Scanning body... stand still in view", "#f59e0b");
         lastVideoTime = -1;
         requestAnimationFrame(predictWebcam);
       } catch (error) {
@@ -505,6 +518,12 @@
         return;
       }
 
+      if (!isCalibrated) {
+        processCalibration(visibleTrackers, nowMs);
+        drawVisualGuides();
+        return;
+      }
+
       const visibleScores = [];
       for (const [name, point] of visibleTrackers) {
         const tracker = trackers[name];
@@ -595,6 +614,71 @@
       );
 
       drawVisualGuides();
+    }
+
+    function processCalibration(visibleTrackers, nowMs) {
+      const requiredTrackers = ["head", "leftShoulder", "rightShoulder", "hips"];
+      const points = Object.fromEntries(visibleTrackers);
+      const fullPoseVisible = requiredTrackers.every(name => points[name]);
+
+      if (!fullPoseVisible) {
+        calibrationStartedAt = null;
+        calibrationAnchorPoints = null;
+        calibrationSums = null;
+        calibrationFrames = 0;
+        setStatus("Scanning body... keep head, both shoulders, and hips in view", "#f59e0b");
+        return;
+      }
+
+      for (const [name, point] of visibleTrackers) {
+        const tracker = trackers[name];
+        tracker.visible = true;
+        tracker.x = point.x;
+        tracker.y = point.y;
+        tracker.smoothedY = point.y;
+      }
+
+      const movedTooMuch = calibrationAnchorPoints && requiredTrackers.some(name => {
+        const anchor = calibrationAnchorPoints[name];
+        const current = points[name];
+        return Math.hypot(current.x - anchor.x, current.y - anchor.y) >
+          torsoHeight * CALIBRATION_MOTION_TOLERANCE;
+      });
+
+      if (calibrationStartedAt === null || movedTooMuch) {
+        calibrationStartedAt = nowMs;
+        calibrationFrames = 0;
+        calibrationAnchorPoints = Object.fromEntries(
+          requiredTrackers.map(name => [name, { ...points[name] }])
+        );
+        calibrationSums = Object.fromEntries(
+          requiredTrackers.map(name => [name, { x: 0, y: 0 }])
+        );
+      }
+
+      for (const name of requiredTrackers) {
+        calibrationSums[name].x += points[name].x;
+        calibrationSums[name].y += points[name].y;
+      }
+      calibrationFrames++;
+
+      const elapsedMs = nowMs - calibrationStartedAt;
+      if (elapsedMs >= CALIBRATION_STABLE_MS) {
+        for (const name of requiredTrackers) {
+          const tracker = trackers[name];
+          tracker.x = calibrationSums[name].x / calibrationFrames;
+          tracker.baselineY = calibrationSums[name].y / calibrationFrames;
+          tracker.smoothedY = tracker.baselineY;
+          tracker.y = tracker.baselineY;
+          tracker.score = 0;
+        }
+        isCalibrated = true;
+        setStatus("Body scanned. Start jumping!", "#22c55e");
+        return;
+      }
+
+      const secondsLeft = Math.ceil((CALIBRATION_STABLE_MS - elapsedMs) / 1000);
+      setStatus(`Scanning body... stand still (${secondsLeft})`, "#f59e0b");
     }
 
     function drawVisualGuides() {
