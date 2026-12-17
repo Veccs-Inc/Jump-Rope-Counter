@@ -113,6 +113,33 @@
       z-index: 10;
     }
 
+    #tracking-diagnostics {
+      position: absolute;
+      top: 112px;
+      left: 20px;
+      z-index: 10;
+      padding: 10px 12px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.82);
+      color: #cbd5e1;
+      font-size: 0.8rem;
+      line-height: 1.5;
+      pointer-events: none;
+    }
+
+    #tracking-diagnostics strong {
+      color: #ffffff;
+    }
+
+    .tracking-point.active {
+      color: #4ade80;
+    }
+
+    .tracking-point.visible {
+      color: #38bdf8;
+    }
+
     #start-screen {
       position: absolute;
       inset: 0;
@@ -185,6 +212,12 @@
         padding: 10px 16px;
       }
 
+      #tracking-diagnostics {
+        top: 100px;
+        left: 12px;
+        font-size: 0.72rem;
+      }
+
       #start-screen h1 {
         font-size: 1.8rem;
       }
@@ -205,6 +238,11 @@
     </div>
 
     <div id="status-banner">Waiting to start...</div>
+    <div id="tracking-diagnostics" aria-live="polite">
+      <strong>Point tracking</strong>
+      <div>Blue = visible; green = rising</div>
+      <div id="tracking-points">Waiting for camera...</div>
+    </div>
 
     <div id="start-screen">
       <h1>Jump Rope Counter</h1>
@@ -228,6 +266,7 @@
     const resetBtn = document.getElementById("reset-btn");
     const jumpCountEl = document.getElementById("jump-count");
     const statusBanner = document.getElementById("status-banner");
+    const trackingPointsEl = document.getElementById("tracking-points");
 
     const defaultStartMessage = startMessage.textContent;
     const TRACKING_RESET_DELAY_MS = 700;
@@ -257,8 +296,26 @@
       head: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
       leftShoulder: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
       rightShoulder: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
-      hips: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false }
+      hips: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
+      knees: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false },
+      ankles: { smoothedY: null, baselineY: null, score: 0, x: 0, y: 0, visible: false }
     };
+    const trackerLabels = {
+      head: "Head",
+      leftShoulder: "L shoulder",
+      rightShoulder: "R shoulder",
+      hips: "Hips",
+      knees: "Knees",
+      ankles: "Ankles"
+    };
+    const trackerRows = Object.fromEntries(
+      Object.entries(trackerLabels).map(([name, label]) => {
+        const row = document.createElement("div");
+        row.textContent = `${label}: not visible`;
+        return [name, row];
+      })
+    );
+    trackingPointsEl.replaceChildren(...Object.values(trackerRows));
     let state = "GROUNDED";
     let lastJumpTime = 0;
     let jumpCandidateFrames = 0;
@@ -477,22 +534,38 @@
       const rShoulder = landmarks[12];
       const lHip = landmarks[23];
       const rHip = landmarks[24];
+      const lKnee = landmarks[25];
+      const rKnee = landmarks[26];
+      const lAnkle = landmarks[27];
+      const rAnkle = landmarks[28];
 
       const shoulderVisible = isVisible(lShoulder) && isVisible(rShoulder);
       const hipVisible = isVisible(lHip) && isVisible(rHip);
+      const kneeVisible = isVisible(lKnee) && isVisible(rKnee);
+      const ankleVisible = isVisible(lAnkle) && isVisible(rAnkle);
       const observations = {
         head: isVisible(nose) ? { x: nose.x, y: nose.y } : null,
         leftShoulder: isVisible(lShoulder) ? { x: lShoulder.x, y: lShoulder.y } : null,
         rightShoulder: isVisible(rShoulder) ? { x: rShoulder.x, y: rShoulder.y } : null,
         hips: hipVisible
           ? { x: (lHip.x + rHip.x) / 2, y: (lHip.y + rHip.y) / 2 }
+          : null,
+        knees: kneeVisible
+          ? { x: (lKnee.x + rKnee.x) / 2, y: (lKnee.y + rKnee.y) / 2 }
+          : null,
+        ankles: ankleVisible
+          ? { x: (lAnkle.x + rAnkle.x) / 2, y: (lAnkle.y + rAnkle.y) / 2 }
           : null
       };
       const visibleTrackers = Object.entries(observations)
         .filter(([, point]) => point !== null);
+      for (const tracker of Object.values(trackers)) {
+        tracker.visible = false;
+      }
 
       if (visibleTrackers.length < 2) {
         handleTrackingLoss("Keep your head, shoulders, and hips in view", nowMs);
+        updateTrackingDiagnostics();
         return;
       }
 
@@ -515,6 +588,7 @@
 
       if (torsoHeight === null) {
         handleTrackingLoss("Step back so your shoulders and hips are visible", nowMs);
+        updateTrackingDiagnostics();
         return;
       }
 
@@ -544,6 +618,7 @@
       for (const [name, point] of Object.entries(observations)) {
         if (point === null) trackers[name].visible = false;
       }
+      updateTrackingDiagnostics();
 
       if (state === "GROUNDED") {
         const jumpingTrackers = visibleScores.filter(
@@ -619,6 +694,18 @@
     function processCalibration(visibleTrackers, nowMs) {
       const requiredTrackers = ["head", "leftShoulder", "rightShoulder", "hips"];
       const points = Object.fromEntries(visibleTrackers);
+      for (const tracker of Object.values(trackers)) {
+        tracker.visible = false;
+      }
+      for (const [name, point] of visibleTrackers) {
+        const tracker = trackers[name];
+        tracker.visible = true;
+        tracker.x = point.x;
+        tracker.y = point.y;
+        tracker.smoothedY = point.y;
+      }
+      updateTrackingDiagnostics();
+
       const fullPoseVisible = requiredTrackers.every(name => points[name]);
 
       if (!fullPoseVisible) {
@@ -628,14 +715,6 @@
         calibrationFrames = 0;
         setStatus("Scanning body... keep head, both shoulders, and hips in view", "#f59e0b");
         return;
-      }
-
-      for (const [name, point] of visibleTrackers) {
-        const tracker = trackers[name];
-        tracker.visible = true;
-        tracker.x = point.x;
-        tracker.y = point.y;
-        tracker.smoothedY = point.y;
       }
 
       const movedTooMuch = calibrationAnchorPoints && requiredTrackers.some(name => {
@@ -652,22 +731,24 @@
           requiredTrackers.map(name => [name, { ...points[name] }])
         );
         calibrationSums = Object.fromEntries(
-          requiredTrackers.map(name => [name, { x: 0, y: 0 }])
+          Object.keys(trackers).map(name => [name, { x: 0, y: 0, count: 0 }])
         );
       }
 
-      for (const name of requiredTrackers) {
-        calibrationSums[name].x += points[name].x;
-        calibrationSums[name].y += points[name].y;
+      for (const [name, point] of visibleTrackers) {
+        calibrationSums[name].x += point.x;
+        calibrationSums[name].y += point.y;
+        calibrationSums[name].count++;
       }
       calibrationFrames++;
 
       const elapsedMs = nowMs - calibrationStartedAt;
       if (elapsedMs >= CALIBRATION_STABLE_MS) {
-        for (const name of requiredTrackers) {
+        for (const [name, sum] of Object.entries(calibrationSums)) {
+          if (sum.count === 0) continue;
           const tracker = trackers[name];
-          tracker.x = calibrationSums[name].x / calibrationFrames;
-          tracker.baselineY = calibrationSums[name].y / calibrationFrames;
+          tracker.x = sum.x / sum.count;
+          tracker.baselineY = sum.y / sum.count;
           tracker.smoothedY = tracker.baselineY;
           tracker.y = tracker.baselineY;
           tracker.score = 0;
@@ -692,6 +773,23 @@
         ctx.beginPath();
         ctx.arc(tracker.x * w, tracker.y * h, 10, 0, 2 * Math.PI);
         ctx.fill();
+      }
+    }
+
+    function updateTrackingDiagnostics() {
+      for (const [name, tracker] of Object.entries(trackers)) {
+        const row = trackerRows[name];
+        const movement = Math.round(tracker.score * 100);
+        row.className = `tracking-point ${
+          tracker.score > JUMP_THRESHOLD ? "active" : tracker.visible ? "visible" : ""
+        }`;
+        row.textContent = `${trackerLabels[name]}: ${
+          !tracker.visible
+            ? "not visible"
+            : `${movement > 0 ? "+" : ""}${movement}% ${
+                tracker.score > JUMP_THRESHOLD ? "UP" : ""
+              }`
+        }`;
       }
     }
 
