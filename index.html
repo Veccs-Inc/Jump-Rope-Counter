@@ -232,8 +232,8 @@
     const defaultStartMessage = startMessage.textContent;
     const TRACKING_RESET_DELAY_MS = 700;
     const JUMP_COOLDOWN_MS = 180;
-    const JUMP_THRESHOLD = 0.12;
-    const LANDING_THRESHOLD = 0.045;
+    const JUMP_THRESHOLD = 0.06;
+    const LANDING_THRESHOLD = 0.025;
 
     let poseLandmarker = null;
     let modelLoading = false;
@@ -505,7 +505,7 @@
         tracker.x = point.x;
         tracker.smoothedY = tracker.smoothedY === null
           ? point.y
-          : 0.45 * point.y + 0.55 * tracker.smoothedY;
+          : 0.65 * point.y + 0.35 * tracker.smoothedY;
         tracker.y = tracker.smoothedY;
 
         if (tracker.baselineY === null) {
@@ -523,15 +523,18 @@
       ).length;
 
       if (state === "GROUNDED") {
-        for (const tracker of visibleScores) {
-          tracker.baselineY = 0.06 * tracker.smoothedY + 0.94 * tracker.baselineY;
-          tracker.score = (tracker.baselineY - tracker.smoothedY) / torsoHeight;
-        }
         const confirmedJump = visibleScores.filter(
           tracker => tracker.score > JUMP_THRESHOLD
         ).length;
         if (confirmedJump >= 2) {
           state = "AIRBORNE";
+        } else {
+          for (const tracker of visibleScores) {
+            if (Math.abs(tracker.score) < LANDING_THRESHOLD) {
+              tracker.baselineY = 0.02 * tracker.smoothedY + 0.98 * tracker.baselineY;
+            }
+            tracker.score = (tracker.baselineY - tracker.smoothedY) / torsoHeight;
+          }
         }
       } else if (landedTrackers >= 2) {
         if (nowMs - lastJumpTime > JUMP_COOLDOWN_MS) {
