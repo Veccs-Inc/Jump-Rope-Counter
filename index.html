@@ -234,6 +234,7 @@
     const JUMP_COOLDOWN_MS = 180;
     const JUMP_THRESHOLD = 0.045;
     const LANDING_THRESHOLD = 0.02;
+    const SINGLE_TRACKER_CONFIRM_FRAMES = 2;
 
     let poseLandmarker = null;
     let modelLoading = false;
@@ -253,6 +254,9 @@
     };
     let state = "GROUNDED";
     let lastJumpTime = 0;
+    let jumpCandidateFrames = 0;
+    let jumpCandidateTrackers = new Set();
+    let airborneTrackers = new Set();
 
     function resetTracking() {
       torsoHeight = null;
@@ -263,6 +267,9 @@
         tracker.visible = false;
       }
       state = "GROUNDED";
+      jumpCandidateFrames = 0;
+      jumpCandidateTrackers.clear();
+      airborneTrackers.clear();
     }
 
     function setStatus(message, color) {
@@ -501,8 +508,8 @@
       const visibleScores = [];
       for (const [name, point] of visibleTrackers) {
         const tracker = trackers[name];
-        if (!tracker) continue;
         tracker.visible = true;
+        tracker.name = name;
         tracker.x = point.x;
         tracker.smoothedY = tracker.smoothedY === null
           ? point.y
@@ -519,16 +526,39 @@
         if (point === null) trackers[name].visible = false;
       }
 
-      const landedTrackers = visibleScores.filter(
-        tracker => Math.abs(tracker.score) < LANDING_THRESHOLD
-      ).length;
-
       if (state === "GROUNDED") {
-        const confirmedJump = visibleScores.filter(
+        const jumpingTrackers = visibleScores.filter(
           tracker => tracker.score > JUMP_THRESHOLD
-        ).length;
-        if (confirmedJump >= 2) {
+        );
+
+        if (jumpingTrackers.length > 0) {
+          const currentTrackers = new Set(
+            jumpingTrackers.map(tracker => tracker.name)
+          );
+          const sustainedTrackers = new Set(
+            [...jumpCandidateTrackers].filter(name => currentTrackers.has(name))
+          );
+
+          if (jumpCandidateFrames > 0 && sustainedTrackers.size > 0) {
+            jumpCandidateFrames++;
+            jumpCandidateTrackers = sustainedTrackers;
+          } else {
+            jumpCandidateFrames = 1;
+            jumpCandidateTrackers = currentTrackers;
+          }
+        } else {
+          jumpCandidateFrames = 0;
+          jumpCandidateTrackers = new Set();
+        }
+
+        if (
+          jumpingTrackers.length >= 2 ||
+          jumpCandidateFrames >= SINGLE_TRACKER_CONFIRM_FRAMES
+        ) {
           state = "AIRBORNE";
+          airborneTrackers = new Set(jumpCandidateTrackers);
+          jumpCandidateFrames = 0;
+          jumpCandidateTrackers = new Set();
         } else {
           for (const tracker of visibleScores) {
             if (Math.abs(tracker.score) < LANDING_THRESHOLD) {
@@ -537,14 +567,26 @@
             tracker.score = (tracker.baselineY - tracker.smoothedY) / torsoHeight;
           }
         }
-      } else if (landedTrackers >= 2) {
-        if (nowMs - lastJumpTime > JUMP_COOLDOWN_MS) {
-          jumps++;
-          lastJumpTime = nowMs;
-          jumpCountEl.textContent = String(jumps);
-          playBeep();
+
+      } else {
+        const landedJumpTrackers = visibleScores.filter(
+          tracker =>
+            airborneTrackers.has(tracker.name) &&
+            Math.abs(tracker.score) < LANDING_THRESHOLD
+        ).length;
+        if (
+          airborneTrackers.size > 0 &&
+          landedJumpTrackers >= Math.ceil(airborneTrackers.size / 2)
+        ) {
+          if (nowMs - lastJumpTime > JUMP_COOLDOWN_MS) {
+            jumps++;
+            lastJumpTime = nowMs;
+            jumpCountEl.textContent = String(jumps);
+            playBeep();
+          }
+          state = "GROUNDED";
+          airborneTrackers.clear();
         }
-        state = "GROUNDED";
       }
 
       setStatus(
